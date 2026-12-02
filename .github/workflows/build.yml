@@ -1,0 +1,878 @@
+name: Build My Screen
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - "*.py"
+      - ".github/workflows/build.yml"
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.7"
+
+      - name: Create the Android project
+        shell: bash
+        run: |
+          set -e
+          rm -rf android
+          mkdir -p "android/app"
+          cat > "android/app/build.gradle.kts" <<'MYSCREEN_EOF'
+          plugins {
+              id("com.android.application")
+          }
+
+          android {
+              namespace = "sa.myscreen.app"
+              compileSdk = 34
+
+              defaultConfig {
+                  applicationId = "sa.myscreen.app"
+                  minSdk = 24
+                  targetSdk = 34
+                  versionCode = 1
+                  versionName = "1.0"
+              }
+
+              buildTypes {
+                  release {
+                      isMinifyEnabled = false
+                  }
+              }
+
+              compileOptions {
+                  sourceCompatibility = JavaVersion.VERSION_17
+                  targetCompatibility = JavaVersion.VERSION_17
+              }
+
+              androidResources {
+                  // الصور والخطوط والصفحة تنحط كما هي بدون ضغط إضافي
+                  noCompress += listOf("jpg", "woff2")
+              }
+          }
+          MYSCREEN_EOF
+          mkdir -p "android/app/src/main"
+          cat > "android/app/src/main/AndroidManifest.xml" <<'MYSCREEN_EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+              <uses-permission android:name="android.permission.INTERNET" />
+              <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+              <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />
+              <uses-permission android:name="android.permission.WAKE_LOCK" />
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK" />
+              <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+
+              <application
+                  android:allowBackup="true"
+                  android:icon="@mipmap/ic_launcher"
+                  android:label="@string/app_name"
+                  android:supportsRtl="true"
+                  android:resizeableActivity="true"
+                  android:theme="@style/AppTheme">
+
+                  <activity
+                      android:name=".MainActivity"
+                      android:exported="true"
+                      android:launchMode="singleTask"
+                      android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden|keyboard|navigation|uiMode|density">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+
+                  <service
+                      android:name=".QuranService"
+                      android:exported="false"
+                      android:foregroundServiceType="mediaPlayback" />
+
+                  <service
+                      android:name=".MyScreenDream"
+                      android:exported="true"
+                      android:label="@string/app_name"
+                      android:permission="android.permission.BIND_DREAM_SERVICE">
+                      <intent-filter>
+                          <action android:name="android.service.dreams.DreamService" />
+                          <category android:name="android.intent.category.DEFAULT" />
+                      </intent-filter>
+                  </service>
+              </application>
+          </manifest>
+          MYSCREEN_EOF
+          mkdir -p "android/app/src/main/java/sa/myscreen/app"
+          cat > "android/app/src/main/java/sa/myscreen/app/Bridge.java" <<'MYSCREEN_EOF'
+          package sa.myscreen.app;
+
+          import android.content.Context;
+          import android.content.Intent;
+          import android.provider.Settings;
+          import android.webkit.JavascriptInterface;
+
+          /** الجسر بين الصفحة (JavaScript) ومشغّل القرآن في الجوال. */
+          final class Bridge {
+              private final Context ctx;
+
+              Bridge(Context ctx) { this.ctx = ctx; }
+
+              @JavascriptInterface
+              public void play(String json) { QuranPlayer.get(ctx).play(json); }
+
+              @JavascriptInterface
+              public void pause() { QuranPlayer.get(ctx).pause(); }
+
+              @JavascriptInterface
+              public void setMode(String mode) { QuranPlayer.get(ctx).setMode(mode); }
+
+              @JavascriptInterface
+              public String state() { return QuranPlayer.get(ctx).state(); }
+
+              @JavascriptInterface
+              public void openDream() {
+                  String[] actions = {Settings.ACTION_DREAM_SETTINGS, Settings.ACTION_DISPLAY_SETTINGS};
+                  for (String a : actions) {
+                      try {
+                          Intent i = new Intent(a);
+                          i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                          ctx.startActivity(i);
+                          return;
+                      } catch (Exception ignored) { }
+                  }
+              }
+          }
+          MYSCREEN_EOF
+          mkdir -p "android/app/src/main/java/sa/myscreen/app"
+          cat > "android/app/src/main/java/sa/myscreen/app/MainActivity.java" <<'MYSCREEN_EOF'
+          package sa.myscreen.app;
+
+          import android.Manifest;
+          import android.app.Activity;
+          import android.content.pm.PackageManager;
+          import android.os.Build;
+          import android.os.Bundle;
+          import android.view.View;
+          import android.view.WindowManager;
+          import android.webkit.WebView;
+
+          public class MainActivity extends Activity {
+              private WebView web;
+
+              @Override
+              protected void onCreate(Bundle savedInstanceState) {
+                  super.onCreate(savedInstanceState);
+                  getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);   // الشاشة تبقى شغّالة والتطبيق مفتوح
+                  QuranPlayer.get(this);
+                  web = Web.create(this, null);
+                  setContentView(web);
+                  hideBars();
+                  if (Build.VERSION.SDK_INT >= 33
+                          && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
+                      requestPermissions(new String[]{Manifest.permission.POST_NOTIFICATIONS}, 1);
+                  }
+              }
+
+              @SuppressWarnings("deprecation")
+              private void hideBars() {
+                  getWindow().getDecorView().setSystemUiVisibility(
+                          View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY
+                                  | View.SYSTEM_UI_FLAG_HIDE_NAVIGATION
+                                  | View.SYSTEM_UI_FLAG_FULLSCREEN);
+              }
+
+              @Override
+              public void onWindowFocusChanged(boolean hasFocus) {
+                  super.onWindowFocusChanged(hasFocus);
+                  if (hasFocus) hideBars();
+              }
+
+              @Override
+              @SuppressWarnings("deprecation")
+              public void onBackPressed() {
+                  if (web == null) { super.onBackPressed(); return; }
+                  web.evaluateJavascript("(window.nativeBack && window.nativeBack()) ? '1' : '0'", v -> {
+                      if (!"\"1\"".equals(v)) finish();   // التلاوة تكمل بعد الخروج
+                  });
+              }
+
+              @Override
+              protected void onResume() {
+                  super.onResume();
+                  if (web != null) web.onResume();
+                  hideBars();
+              }
+
+              @Override
+              protected void onPause() {
+                  if (web != null) web.onPause();
+                  super.onPause();
+              }
+
+              @Override
+              protected void onDestroy() {
+                  if (web != null) {
+                      web.destroy();
+                      web = null;
+                  }
+                  super.onDestroy();
+              }
+          }
+          MYSCREEN_EOF
+          mkdir -p "android/app/src/main/java/sa/myscreen/app"
+          cat > "android/app/src/main/java/sa/myscreen/app/MyScreenDream.java" <<'MYSCREEN_EOF'
+          package sa.myscreen.app;
+
+          import android.service.dreams.DreamService;
+          import android.webkit.WebView;
+
+          /** شاشة التوقف: نفس «شاشتي» تظهر تلقائياً وقت الشحن. أي لمسة تقفلها. */
+          public class MyScreenDream extends DreamService {
+              private WebView web;
+
+              @Override
+              public void onAttachedToWindow() {
+                  super.onAttachedToWindow();
+                  setInteractive(false);
+                  setFullscreen(true);
+                  setScreenBright(true);
+                  web = Web.create(this, "dream=1");
+                  setContentView(web);
+              }
+
+              @Override
+              public void onDetachedFromWindow() {
+                  if (web != null) {
+                      try { web.destroy(); } catch (Exception ignored) { }
+                      web = null;
+                  }
+                  super.onDetachedFromWindow();
+              }
+          }
+          MYSCREEN_EOF
+          mkdir -p "android/app/src/main/java/sa/myscreen/app"
+          cat > "android/app/src/main/java/sa/myscreen/app/QuranPlayer.java" <<'MYSCREEN_EOF'
+          package sa.myscreen.app;
+
+          import android.content.Context;
+          import android.content.SharedPreferences;
+          import android.media.AudioAttributes;
+          import android.media.AudioManager;
+          import android.media.MediaPlayer;
+          import android.net.wifi.WifiManager;
+          import android.os.Handler;
+          import android.os.Looper;
+          import android.os.PowerManager;
+
+          import org.json.JSONArray;
+          import org.json.JSONObject;
+
+          import java.util.Arrays;
+
+          /**
+           * مشغّل القرآن: يشتغل في الجوال نفسه، فيكمل والشاشة مقفلة أو التطبيق بالخلفية.
+           * يحفظ موضع كل سورة، ويعيد الاتصال تلقائياً إذا انقطع النت، ويكمل من نفس المكان.
+           */
+          final class QuranPlayer implements AudioManager.OnAudioFocusChangeListener {
+              private static QuranPlayer instance;
+
+              static synchronized QuranPlayer get(Context c) {
+                  if (instance == null) instance = new QuranPlayer(c.getApplicationContext());
+                  return instance;
+              }
+
+              private final Context ctx;
+              private final Handler h = new Handler(Looper.getMainLooper());
+              private final SharedPreferences prefs;
+              private final AudioManager am;
+              private WifiManager.WifiLock wifi;
+
+              private MediaPlayer mp;
+              private boolean prepared;
+              private volatile boolean want;        // المستخدم يبي التلاوة شغّالة
+              private volatile boolean buffering;
+              private volatile int index = -1;
+              private volatile String mode = "cont";
+              private volatile String server = "";
+              private volatile String reciter = "";
+              private String[] urls = new String[0];
+              private String[] titles = new String[0];
+              private int retries;
+              private int lastPos = -1;
+              private long lastMove;
+              private boolean resumeOnGain;
+              private boolean ticking;
+              private boolean retryPending;
+
+              private QuranPlayer(Context c) {
+                  ctx = c;
+                  prefs = c.getSharedPreferences("quran", Context.MODE_PRIVATE);
+                  am = (AudioManager) c.getSystemService(Context.AUDIO_SERVICE);
+                  mode = prefs.getString("mode", "cont");
+              }
+
+              // ------------------------------------------------------------ أوامر من الصفحة
+              void play(final String json) {
+                  h.post(() -> {
+                      try {
+                          JSONObject o = new JSONObject(json);
+                          JSONArray u = o.getJSONArray("urls");
+                          JSONArray t = o.optJSONArray("titles");
+                          String[] nu = new String[u.length()];
+                          String[] nt = new String[u.length()];
+                          for (int i = 0; i < nu.length; i++) {
+                              nu[i] = u.getString(i);
+                              nt[i] = t != null && i < t.length() ? t.getString(i) : "";
+                          }
+                          int idx = o.optInt("index", 0);
+                          setMode(o.optString("mode", mode));
+                          reciter = o.optString("reciter", "");
+                          server = o.optString("server", "");
+                          boolean same = mp != null && prepared && idx == index && Arrays.equals(nu, urls);
+                          urls = nu;
+                          titles = nt;
+                          want = true;
+                          resumeOnGain = false;
+                          requestFocus();
+                          acquireWifi();
+                          QuranService.start(ctx);
+                          if (same) {
+                              try { mp.setVolume(1f, 1f); mp.start(); } catch (Exception e) { startIndex(idx); }
+                              buffering = false;
+                              QuranService.update(ctx);
+                          } else {
+                              startIndex(idx);
+                          }
+                          ensureTicker();
+                      } catch (Exception ignored) { }
+                  });
+              }
+
+              void pause() {
+                  h.post(() -> {
+                      want = false;
+                      resumeOnGain = false;
+                      h.removeCallbacks(retry);
+                      retryPending = false;
+                      savePos();
+                      if (mp != null && prepared) {
+                          try { mp.pause(); } catch (Exception ignored) { }
+                      } else {
+                          release();
+                      }
+                      buffering = false;
+                      stopAll();
+                  });
+              }
+
+              void setMode(String m) {
+                  if ("cont".equals(m) || "one".equals(m)) {
+                      mode = m;
+                      prefs.edit().putString("mode", m).apply();
+                  }
+              }
+
+              String state() {
+                  try {
+                      JSONObject o = new JSONObject();
+                      o.put("playing", want);
+                      o.put("buffering", buffering);
+                      o.put("index", index);
+                      o.put("server", server);
+                      o.put("mode", mode);
+                      return o.toString();
+                  } catch (Exception e) {
+                      return "{}";
+                  }
+              }
+
+              String title() { return index >= 0 && index < titles.length ? titles[index] : "القرآن الكريم"; }
+
+              String reciter() { return reciter; }
+
+              boolean isWanted() { return want; }
+
+              // ------------------------------------------------------------ التشغيل
+              private void startIndex(int i) {
+                  int n = urls.length;
+                  if (n == 0) return;
+                  index = ((i % n) + n) % n;
+                  release();
+                  prepared = false;
+                  buffering = true;
+                  lastPos = -1;
+                  lastMove = System.currentTimeMillis();
+                  final String url = urls[index];
+                  final MediaPlayer m = new MediaPlayer();
+                  mp = m;
+                  try {
+                      m.setAudioAttributes(new AudioAttributes.Builder()
+                              .setUsage(AudioAttributes.USAGE_MEDIA)
+                              .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                              .build());
+                      m.setWakeMode(ctx, PowerManager.PARTIAL_WAKE_LOCK);
+                      m.setDataSource(url);
+                      m.setOnPreparedListener(p -> {
+                          if (p != mp) return;
+                          prepared = true;
+                          int pos = prefs.getInt(key(url), 0);
+                          if (pos > 5000) {
+                              try { p.seekTo(pos - 3000); } catch (Exception ignored) { }
+                          }
+                          if (want) {
+                              try { p.start(); } catch (Exception ignored) { }
+                          }
+                          buffering = false;
+                          retries = 0;
+                          lastMove = System.currentTimeMillis();
+                          QuranService.update(ctx);
+                      });
+                      m.setOnCompletionListener(p -> {
+                          if (p != mp) return;
+                          // أحياناً ينقطع البث فيعتبرها انتهت: نتأكد إنها وصلت للنهاية فعلاً
+                          int dur = -1, pos = -1;
+                          try { dur = p.getDuration(); pos = p.getCurrentPosition(); } catch (Exception ignored) { }
+                          if (dur > 0 && pos >= 0 && pos < dur - 8000) {
+                              if (pos > 0) prefs.edit().putInt(key(url), pos).apply();
+                              scheduleRetry();
+                              return;
+                          }
+                          prefs.edit().remove(key(url)).apply();
+                          if (want && "cont".equals(mode)) {
+                              startIndex(index + 1);
+                          } else {
+                              want = false;
+                              release();
+                              stopAll();
+                          }
+                      });
+                      m.setOnErrorListener((p, what, extra) -> {
+                          if (p == mp) scheduleRetry();
+                          return true;
+                      });
+                      m.setOnInfoListener((p, what, extra) -> {
+                          if (what == MediaPlayer.MEDIA_INFO_BUFFERING_START) buffering = true;
+                          else if (what == MediaPlayer.MEDIA_INFO_BUFFERING_END) buffering = false;
+                          return false;
+                      });
+                      m.prepareAsync();
+                  } catch (Exception e) {
+                      scheduleRetry();
+                  }
+                  QuranService.update(ctx);
+              }
+
+              private final Runnable retry = () -> {
+                  retryPending = false;
+                  if (want) startIndex(index);
+              };
+
+              private void scheduleRetry() {
+                  savePos();
+                  release();
+                  buffering = true;
+                  int delay = Math.min(30000, 2000 * (++retries));
+                  h.removeCallbacks(retry);
+                  retryPending = true;
+                  h.postDelayed(retry, delay);
+              }
+
+              private final Runnable tick = new Runnable() {
+                  @Override
+                  public void run() {
+                      if (!want) { ticking = false; return; }
+                      long now = System.currentTimeMillis();
+                      if (resumeOnGain) {                            // متوقف مؤقتاً بسبب مكالمة
+                          lastMove = now;
+                          h.postDelayed(this, 10000);
+                          return;
+                      }
+                      if (mp != null && prepared) {
+                          savePos();
+                          int pos = -1;
+                          boolean playing = false;
+                          try { pos = mp.getCurrentPosition(); playing = mp.isPlaying(); } catch (Exception ignored) { }
+                          if (playing && pos != lastPos) {
+                              lastPos = pos;
+                              lastMove = now;
+                          } else if (!playing && !buffering) {
+                              try { mp.start(); } catch (Exception ignored) { }
+                          }
+                      }
+                      // ما يتقدم ولا يحمّل من فترة طويلة: نعيد الاتصال من نفس الموضع
+                      if (now - lastMove > 45000 && !retryPending) scheduleRetry();
+                      h.postDelayed(this, 10000);
+                  }
+              };
+
+              private void ensureTicker() {
+                  if (ticking) return;
+                  ticking = true;
+                  h.postDelayed(tick, 10000);
+              }
+
+              private void savePos() {
+                  if (mp == null || !prepared || index < 0 || index >= urls.length) return;
+                  try {
+                      int p = mp.getCurrentPosition();
+                      if (p > 0) prefs.edit().putInt(key(urls[index]), p).apply();
+                  } catch (Exception ignored) { }
+              }
+
+              private static String key(String url) { return "pos:" + url; }
+
+              private void release() {
+                  MediaPlayer m = mp;
+                  mp = null;
+                  prepared = false;
+                  if (m != null) {
+                      try { m.reset(); } catch (Exception ignored) { }
+                      try { m.release(); } catch (Exception ignored) { }
+                  }
+              }
+
+              private void stopAll() {
+                  releaseWifi();
+                  try { am.abandonAudioFocus(this); } catch (Exception ignored) { }
+                  QuranService.stop(ctx);
+              }
+
+              // ------------------------------------------------------------ الواي فاي والصوت
+              private void acquireWifi() {
+                  try {
+                      if (wifi == null) {
+                          WifiManager wm = (WifiManager) ctx.getSystemService(Context.WIFI_SERVICE);
+                          wifi = wm.createWifiLock(WifiManager.WIFI_MODE_FULL_HIGH_PERF, "myscreen:quran");
+                          wifi.setReferenceCounted(false);
+                      }
+                      if (!wifi.isHeld()) wifi.acquire();
+                  } catch (Exception ignored) { }
+              }
+
+              private void releaseWifi() {
+                  try { if (wifi != null && wifi.isHeld()) wifi.release(); } catch (Exception ignored) { }
+              }
+
+              private void requestFocus() {
+                  try { am.requestAudioFocus(this, AudioManager.STREAM_MUSIC, AudioManager.AUDIOFOCUS_GAIN); } catch (Exception ignored) { }
+              }
+
+              @Override
+              public void onAudioFocusChange(final int change) {
+                  h.post(() -> {
+                      if (change == AudioManager.AUDIOFOCUS_LOSS) {
+                          pause();                                   // تطبيق ثاني شغّل صوت
+                      } else if (change == AudioManager.AUDIOFOCUS_LOSS_TRANSIENT) {
+                          if (want) {                                // مكالمة مثلاً: نوقف مؤقتاً ونرجع بعدها
+                              resumeOnGain = true;
+                              savePos();
+                              try { if (mp != null && prepared) mp.pause(); } catch (Exception ignored) { }
+                          }
+                      } else if (change == AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK) {
+                          try { if (mp != null) mp.setVolume(0.3f, 0.3f); } catch (Exception ignored) { }
+                      } else if (change == AudioManager.AUDIOFOCUS_GAIN) {
+                          try { if (mp != null) mp.setVolume(1f, 1f); } catch (Exception ignored) { }
+                          if (resumeOnGain && want) {
+                              resumeOnGain = false;
+                              try { if (mp != null && prepared) mp.start(); else startIndex(index); } catch (Exception e) { startIndex(index); }
+                          }
+                      }
+                  });
+              }
+          }
+          MYSCREEN_EOF
+          mkdir -p "android/app/src/main/java/sa/myscreen/app"
+          cat > "android/app/src/main/java/sa/myscreen/app/QuranService.java" <<'MYSCREEN_EOF'
+          package sa.myscreen.app;
+
+          import android.app.Notification;
+          import android.app.NotificationChannel;
+          import android.app.NotificationManager;
+          import android.app.PendingIntent;
+          import android.app.Service;
+          import android.content.Context;
+          import android.content.Intent;
+          import android.content.pm.ServiceInfo;
+          import android.graphics.drawable.Icon;
+          import android.os.Build;
+          import android.os.IBinder;
+
+          /** خدمة تبقي التلاوة شغّالة والشاشة مقفلة، مع إشعار فيه زر الإيقاف. */
+          public class QuranService extends Service {
+              private static final String CHANNEL = "quran";
+              private static final int ID = 7;
+              private static volatile boolean running;
+
+              static void start(Context c) {
+                  try {
+                      Intent i = new Intent(c, QuranService.class);
+                      if (Build.VERSION.SDK_INT >= 26) c.startForegroundService(i);
+                      else c.startService(i);
+                  } catch (Exception ignored) { }
+              }
+
+              static void stop(Context c) {
+                  try { c.stopService(new Intent(c, QuranService.class)); } catch (Exception ignored) { }
+              }
+
+              static void update(Context c) {
+                  if (!running) return;
+                  try {
+                      NotificationManager nm = (NotificationManager) c.getSystemService(Context.NOTIFICATION_SERVICE);
+                      nm.notify(ID, build(c));
+                  } catch (Exception ignored) { }
+              }
+
+              @Override
+              public int onStartCommand(Intent intent, int flags, int startId) {
+                  Notification n = build(this);
+                  try {
+                      if (Build.VERSION.SDK_INT >= 29) startForeground(ID, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK);
+                      else startForeground(ID, n);
+                      running = true;
+                  } catch (Exception ignored) { }
+                  if (intent != null && "pause".equals(intent.getAction())) {
+                      QuranPlayer.get(this).pause();
+                  }
+                  return START_NOT_STICKY;
+              }
+
+              @Override
+              public void onDestroy() {
+                  running = false;
+                  super.onDestroy();
+              }
+
+              @Override
+              public IBinder onBind(Intent intent) { return null; }
+
+              private static Notification build(Context c) {
+                  if (Build.VERSION.SDK_INT >= 26) {
+                      NotificationManager nm = (NotificationManager) c.getSystemService(Context.NOTIFICATION_SERVICE);
+                      if (nm.getNotificationChannel(CHANNEL) == null) {
+                          NotificationChannel ch = new NotificationChannel(CHANNEL, "تلاوة القرآن", NotificationManager.IMPORTANCE_LOW);
+                          ch.setShowBadge(false);
+                          nm.createNotificationChannel(ch);
+                      }
+                  }
+                  int fl = PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE;
+                  Intent open = new Intent(c, MainActivity.class);
+                  open.addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP);
+                  PendingIntent piOpen = PendingIntent.getActivity(c, 1, open, fl);
+                  Intent stop = new Intent(c, QuranService.class).setAction("pause");
+                  PendingIntent piStop = PendingIntent.getService(c, 2, stop, fl);
+
+                  QuranPlayer p = QuranPlayer.get(c);
+                  Notification.Builder b = Build.VERSION.SDK_INT >= 26 ? new Notification.Builder(c, CHANNEL) : new Notification.Builder(c);
+                  b.setSmallIcon(R.drawable.ic_note)
+                          .setContentTitle(p.title())
+                          .setContentText(p.reciter())
+                          .setContentIntent(piOpen)
+                          .setOngoing(true)
+                          .setShowWhen(false)
+                          .setVisibility(Notification.VISIBILITY_PUBLIC)
+                          .setCategory(Notification.CATEGORY_TRANSPORT)
+                          .addAction(new Notification.Action.Builder(Icon.createWithResource(c, R.drawable.ic_note), "إيقاف", piStop).build());
+                  return b.build();
+              }
+          }
+          MYSCREEN_EOF
+          mkdir -p "android/app/src/main/java/sa/myscreen/app"
+          cat > "android/app/src/main/java/sa/myscreen/app/Web.java" <<'MYSCREEN_EOF'
+          package sa.myscreen.app;
+
+          import android.annotation.SuppressLint;
+          import android.content.Context;
+          import android.content.Intent;
+          import android.net.Uri;
+          import android.webkit.WebResourceRequest;
+          import android.webkit.WebSettings;
+          import android.webkit.WebView;
+          import android.webkit.WebViewClient;
+
+          /** إعداد مشترك لصفحة «شاشتي» في التطبيق وفي شاشة التوقف. */
+          final class Web {
+              static final String PAGE = "file:///android_asset/index.html";
+
+              private Web() { }
+
+              @SuppressLint({"SetJavaScriptEnabled", "JavascriptInterface"})
+              static WebView create(final Context ctx, String query) {
+                  WebView w = new WebView(ctx);
+                  w.setBackgroundColor(0xFF05070F);
+                  WebSettings s = w.getSettings();
+                  s.setJavaScriptEnabled(true);
+                  s.setDomStorageEnabled(true);
+                  s.setAllowFileAccess(true);
+                  s.setAllowFileAccessFromFileURLs(true);
+                  s.setAllowUniversalAccessFromFileURLs(true);   // يسمح للصفحة تطلب مواقيت الصلاة والطقس من الإنترنت
+                  s.setMediaPlaybackRequiresUserGesture(false);
+                  s.setTextZoom(100);
+                  s.setSupportZoom(false);
+                  s.setBuiltInZoomControls(false);
+                  w.setVerticalScrollBarEnabled(false);
+                  w.setHorizontalScrollBarEnabled(false);
+                  w.setOverScrollMode(WebView.OVER_SCROLL_NEVER);
+                  w.addJavascriptInterface(new Bridge(ctx), "QNative");
+                  w.setWebViewClient(new WebViewClient() {
+                      @Override
+                      public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest request) {
+                          Uri u = request.getUrl();
+                          if ("file".equals(u.getScheme())) return false;
+                          try {
+                              Intent i = new Intent(Intent.ACTION_VIEW, u);
+                              i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                              ctx.startActivity(i);
+                          } catch (Exception ignored) { }
+                          return true;
+                      }
+                  });
+                  w.loadUrl(query == null ? PAGE : PAGE + "?" + query);
+                  return w;
+              }
+          }
+          MYSCREEN_EOF
+          mkdir -p "android/app/src/main/res/drawable"
+          cat > "android/app/src/main/res/drawable/ic_launcher_fg.xml" <<'MYSCREEN_EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <vector xmlns:android="http://schemas.android.com/apk/res/android"
+              android:width="108dp" android:height="108dp"
+              android:viewportWidth="108" android:viewportHeight="108">
+              <path android:fillColor="#D9B46A"
+                  android:pathData="M62,32 A22,22 0 1,0 76,70 A18,18 0 1,1 62,32 Z" />
+              <path android:fillColor="#F4EFE6" android:pathData="M70,38 l1.6,3.4 3.7,.5 -2.7,2.6 .7,3.7 -3.3,-1.8 -3.3,1.8 .7,-3.7 -2.7,-2.6 3.7,-.5 z" />
+          </vector>
+          MYSCREEN_EOF
+          mkdir -p "android/app/src/main/res/drawable"
+          cat > "android/app/src/main/res/drawable/ic_note.xml" <<'MYSCREEN_EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <vector xmlns:android="http://schemas.android.com/apk/res/android"
+              android:width="24dp" android:height="24dp"
+              android:viewportWidth="24" android:viewportHeight="24">
+              <path android:fillColor="#FFFFFFFF"
+                  android:pathData="M14,3 A9,9 0 1,0 20,17 A7.5,7.5 0 1,1 14,3 Z" />
+          </vector>
+          MYSCREEN_EOF
+          mkdir -p "android/app/src/main/res/mipmap-anydpi-v26"
+          cat > "android/app/src/main/res/mipmap-anydpi-v26/ic_launcher.xml" <<'MYSCREEN_EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android">
+              <background android:drawable="@color/bg" />
+              <foreground android:drawable="@drawable/ic_launcher_fg" />
+          </adaptive-icon>
+          MYSCREEN_EOF
+          mkdir -p "android/app/src/main/res/mipmap"
+          cat > "android/app/src/main/res/mipmap/ic_launcher.xml" <<'MYSCREEN_EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <layer-list xmlns:android="http://schemas.android.com/apk/res/android">
+              <item><shape android:shape="oval"><solid android:color="#05070F" /></shape></item>
+              <item android:drawable="@drawable/ic_launcher_fg" />
+          </layer-list>
+          MYSCREEN_EOF
+          mkdir -p "android/app/src/main/res/values"
+          cat > "android/app/src/main/res/values/strings.xml" <<'MYSCREEN_EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <resources>
+              <string name="app_name">My Screen</string>
+          </resources>
+          MYSCREEN_EOF
+          mkdir -p "android/app/src/main/res/values"
+          cat > "android/app/src/main/res/values/themes.xml" <<'MYSCREEN_EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <resources>
+              <color name="bg">#05070F</color>
+              <style name="AppTheme" parent="android:Theme.Material.NoActionBar">
+                  <item name="android:windowBackground">@color/bg</item>
+                  <item name="android:statusBarColor">@color/bg</item>
+                  <item name="android:navigationBarColor">@color/bg</item>
+              </style>
+          </resources>
+          MYSCREEN_EOF
+          mkdir -p "android/."
+          cat > "android/build.gradle.kts" <<'MYSCREEN_EOF'
+          plugins {
+              id("com.android.application") version "8.5.2" apply false
+          }
+          MYSCREEN_EOF
+          mkdir -p "android/."
+          cat > "android/build_page.py" <<'MYSCREEN_EOF'
+          # -*- coding: utf-8 -*-
+          """يجهّز صفحة My Screen للجوال مع الخطوط والصور داخل التطبيق.
+          الاستخدام: python build_page.py <مجلد my_screen.py> <مجلد assets>"""
+          import os
+          import shutil
+          import sys
+
+          src, out = os.path.abspath(sys.argv[1]), os.path.abspath(sys.argv[2])
+          sys.path.insert(0, src)
+          import my_screen as s  # noqa: E402
+
+          log = []
+          s.fetch_stock_photos(log, only_if_empty=True)
+          html = s.page(0, 0, keep_src="", device="phone", log=log,
+                        features={"verses": True, "hadith": True, "matches": True, "weather": True, "quran": True})
+          os.makedirs(os.path.join(out, "photos"), exist_ok=True)
+          with open(os.path.join(out, "index.html"), "w", encoding="utf-8") as f:
+              f.write(html)
+          for n in s.photo_names():
+              shutil.copy(os.path.join(s.PHOTO_DIR, n), os.path.join(out, "photos", n))
+          print("\n".join(log))
+          print("page: %d KB, photos: %d" % (len(html.encode()) // 1024, len(s.photo_names())))
+          if "ShUI" not in html:
+              print("::warning::fonts were not embedded")
+          if '"recs"' not in html:
+              print("::error::ما قدرت أحمّل قائمة القرّاء من mp3quran.net — أعد تشغيل البناء بعد شوي")
+              sys.exit(1)
+          MYSCREEN_EOF
+          mkdir -p "android/."
+          cat > "android/gradle.properties" <<'MYSCREEN_EOF'
+          org.gradle.jvmargs=-Xmx2048m -Dfile.encoding=UTF-8
+          android.nonTransitiveRClass=true
+          MYSCREEN_EOF
+          mkdir -p "android/."
+          cat > "android/settings.gradle.kts" <<'MYSCREEN_EOF'
+          pluginManagement {
+              repositories {
+                  google()
+                  mavenCentral()
+                  gradlePluginPortal()
+              }
+          }
+          dependencyResolutionManagement {
+              repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
+              repositories {
+                  google()
+                  mavenCentral()
+              }
+          }
+          rootProject.name = "MyScreen"
+          include(":app")
+          MYSCREEN_EOF
+
+      - name: Build the page, fonts and photos
+        run: python3 android/build_page.py . android/app/src/main/assets
+
+      - name: Build APK
+        working-directory: android
+        run: |
+          gradle assembleDebug --no-daemon --stacktrace
+          cp app/build/outputs/apk/debug/app-debug.apk ../MyScreen.apk
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: MyScreen-Android
+          path: MyScreen.apk
